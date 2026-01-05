@@ -4,98 +4,101 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
-#include <time.h>
 
-// ----------------- CONFIG DEFAULTS -----------------
 #define DEFAULT_PROD_HOST "yht.co.id"
-#define DEFAULT_PROD_PORT 443
 #define DEFAULT_SECRET "T4K3IFJ4W5A0UL4U99BY"
 
-// Serial/UNO (Menggunakan Pin 18 & 19 sesuai update terakhirmu)
+// Pin & Serial
+#define RESET_PIN 4 
 #define RXD2 18
 #define TXD2 19
 HardwareSerial SerialUno(2);
 
 // Timing
 unsigned long lastSendAt = 0;
-const unsigned long SEND_INTERVAL_MS = 1000;      // Kirim kelembapan tiap 1 detik
 unsigned long lastFetchAt = 0;
-const unsigned long FETCH_INTERVAL_MS = 1000;     // AMBIL SETTING TIAP 1 DETIK (Disesuaikan)
+const unsigned long INTERVAL_MS = 1000; // 1 Detik untuk GET & POST
 
 // Variables
 int lastHumidity = -1;
 String inBuffer = "";
-String settingsPayload = ""; 
+String settingsPayload = "";
 String runtimeServer = DEFAULT_PROD_HOST;
 String runtimeSecret = DEFAULT_SECRET;
-const char* URI_POST = "/iot/suhu";
-const char* URI_SETTINGS = "/setting/all";
 
 WiFiClientSecure secureClient;
 
-// ----------------- FUNGSI AMBIL SETTING (GET) -----------------
+void checkResetButton() {
+  if (digitalRead(RESET_PIN) == LOW) {
+    int counter = 0;
+    Serial.println("[RESET] Tombol ditekan, tahan 3 detik untuk reset WiFi...");
+    while (digitalRead(RESET_PIN) == LOW && counter < 30) {
+      delay(100);
+      counter++;
+    }
+    if (counter >= 30) {
+      Serial.println("[RESET] WiFi Cleared! Restarting...");
+      WiFiManager wm;
+      wm.resetSettings();
+      delay(1000);
+      ESP.restart();
+    }
+  }
+}
+
 bool fetchSettingsOnce() {
-  secureClient.setInsecure(); // Bypass SSL check untuk kecepatan
+  secureClient.setInsecure();
   HTTPClient http;
-  
-  // URL lengkap dengan https
-  String url = "https://" + runtimeServer + URI_SETTINGS;
-  
+  String url = "https://" + runtimeServer + "/setting/all";
   if (http.begin(secureClient, url)) {
     http.addHeader("X-API-Key", runtimeSecret);
     http.addHeader("Host", runtimeServer);
-    http.setTimeout(2000); // Timeout pendek agar loop tidak macet lama
-
+    http.setTimeout(2000);
     int httpCode = http.GET();
     if (httpCode == 200) {
       String payload = http.getString();
       DynamicJsonDocument doc(2048);
-      DeserializationError err = deserializeJson(doc, payload);
-      
-      if (!err && doc.containsKey("data")) {
+      if (!deserializeJson(doc, payload) && doc.containsKey("data")) {
         JsonArray arr = doc["data"].as<JsonArray>();
         String out = "";
         for (JsonObject obj : arr) {
-          const char* name = obj["namaSetting"] | "";
-          const char* status = obj["status"] | "";
-          if (strlen(name) == 0) continue;
-          if (out.length() > 0) out += ";";
-          out += String(name) + "=" + String(status);
-        }
-        if (out.length() > 0) {
-          settingsPayload = out + "\n";
-          // Langsung kirim ke UNO
-          for (size_t i=0; i<settingsPayload.length(); ++i) {
-            SerialUno.write((uint8_t)settingsPayload[i]);
-            delayMicroseconds(200);
+          const char* n = obj["namaSetting"] | "";
+          const char* s = obj["status"] | "";
+          if (strlen(n) > 0) {
+            if (out.length() > 0) out += ";";
+            out += String(n) + "=" + String(s);
           }
-          Serial.print("[SETTINGS] Sent to UNO: "); Serial.println(settingsPayload);
+        }
+        // Di ESP32, bagian kirim ke UNO:
+        if (out.length() > 0) {
+            settingsPayload = out + "\n";
+            // Kirim pelan-pelan (karakter per karakter)
+            for (size_t i = 0; i < settingsPayload.length(); ++i) {
+                SerialUno.write(settingsPayload[i]);
+                delay(2); // Kasih jeda 2ms antar karakter agar SoftwareSerial Uno sempat baca
+            }
+            Serial.print("[SETTINGS] Sent to UNO: "); Serial.print(settingsPayload);
         }
       }
-      http.end();
-      return true;
     }
     http.end();
+    return true;
   }
   return false;
 }
 
-// ----------------- FUNGSI KIRIM DATA (POST) -----------------
 bool postHumidityHTTPS(int humidity) {
   secureClient.setInsecure();
   HTTPClient http;
-  String url = "https://" + runtimeServer + URI_POST;
-
+  String url = "https://" + runtimeServer + "/iot/suhu";
   if (http.begin(secureClient, url)) {
     http.addHeader("Content-Type", "application/json");
     http.addHeader("X-API-Key", runtimeSecret);
     http.addHeader("Host", runtimeServer);
-
-    String jsonPayload = "{\"humidity\":" + String(humidity) + "}";
-    int httpCode = http.POST(jsonPayload);
-    
+    String json = "{\"humidity\":" + String(humidity) + "}";
+    int httpCode = http.POST(json);
     if (httpCode > 0) {
-      Serial.printf("[POST] Success: %d\n", httpCode);
+      Serial.printf("[POST] Humidity %d Success: %d\n", humidity, httpCode);
       http.end();
       return (httpCode >= 200 && httpCode < 300);
     }
@@ -107,54 +110,58 @@ bool postHumidityHTTPS(int humidity) {
 void setup() {
   Serial.begin(115200);
   SerialUno.begin(9600, SERIAL_8N1, RXD2, TXD2);
-  
-  Serial.println("\n==== ESP32 Smart Grape - High Frequency Mode ====");
+  pinMode(RESET_PIN, INPUT_PULLUP);
   
   WiFi.mode(WIFI_STA);
   WiFiManager wm;
-  if (!wm.autoConnect("ESP32-Setup-AP")) {
-    Serial.println("Gagal konek WiFi, restart...");
-    delay(2000);
+  if (!wm.autoConnect("ESP32-SmartGrape")) {
     ESP.restart();
   }
-  
-  Serial.println("WiFi Terhubung!");
+  Serial.println("WiFi Connected!");
 }
 
 void loop() {
-  // 1. Baca data dari UNO
+  checkResetButton();
+
+  // BACA DARI UNO - Robust Parser
   while (SerialUno.available()) {
     char c = SerialUno.read();
     if (c == '\n') {
       inBuffer.trim();
-      // Ambil angka saja dari buffer
-      String digits = "";
-      for (size_t i=0; i<inBuffer.length(); i++) {
-        if (isDigit(inBuffer[i])) digits += inBuffer[i];
-      }
-      if (digits.length() > 0) {
-        lastHumidity = digits.toInt();
-        Serial.print("[UNO] Humidity Received: "); Serial.println(lastHumidity);
+      if (inBuffer.length() > 0) {
+        // Cari angka pertama yang muncul di string
+        int foundVal = -1;
+        String temp = "";
+        for(int i=0; i<inBuffer.length(); i++) {
+          if(isDigit(inBuffer[i])) temp += inBuffer[i];
+          else if(temp.length() > 0) break;
+        }
+        if(temp.length() > 0) {
+          lastHumidity = temp.toInt();
+          Serial.print("[UNO] Data Received: "); Serial.println(lastHumidity);
+        }
       }
       inBuffer = "";
-    } else {
+    } else if (c != '\r') {
       inBuffer += c;
     }
   }
 
   unsigned long now = millis();
 
-  // 2. Ambil Settings dari Server (Setiap 1 Detik)
-  if (now - lastFetchAt >= FETCH_INTERVAL_MS) {
+  // GET Settings (1s)
+  if (now - lastFetchAt >= INTERVAL_MS) {
     lastFetchAt = now;
     fetchSettingsOnce();
   }
 
-  // 3. Kirim Humidity ke Server (Setiap 1 Detik)
-  if (now - lastSendAt >= SEND_INTERVAL_MS) {
+  // POST Humidity (1s)
+  if (now - lastSendAt >= INTERVAL_MS) {
     lastSendAt = now;
     if (lastHumidity >= 0) {
       postHumidityHTTPS(lastHumidity);
+    } else {
+      Serial.println("[DEBUG] Waiting for humidity from Uno...");
     }
   }
 }
